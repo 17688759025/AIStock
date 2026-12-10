@@ -10,9 +10,15 @@ on:
     workflows: ['Close snapshot collector']
     types: [completed]
   workflow_dispatch:
+    inputs:
+      trade_date:
+        description: 'Optional Shanghai trade date (YYYY-MM-DD); expired dates skip'
+        required: false
+        type: string
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: close-score-rescue-${{ github.run_id }}
@@ -20,7 +26,7 @@ concurrency:
 
 jobs:
   score:
-    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'schedule') }}
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.head_branch == 'main' && (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_run')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -33,14 +39,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Resolve rescue date without waiting for another session
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/close-run-plan.cjs --recovery
       - name: Recover and publish today's 14:30 window
+        if: ${{ steps.plan.outputs.collect == 'true' }}
         run: |
           set -euo pipefail
-          DATE="$(date +%F)"
+          DATE="$CLOSE_TARGET_DATE"
           CAPTURE="data/close/${DATE}.capture.json"
           RESULT="data/close/${DATE}.result.json"
           if [ -f "$CAPTURE" ] && [ ! -f "$RESULT" ]; then
-            node scripts/collect_close_result.cjs --score-only
+            node scripts/collect_close_result.cjs --score-only --no-wait
           else
             if [ -f "$RESULT" ]; then
               echo "Result already published: $RESULT"
@@ -48,13 +60,14 @@ jobs:
             fi
             # A late runner is still allowed to collect today's inputs. The
             # collector freezes the 14:00–14:30 minute window, never 'now'.
-            node scripts/collect_close_result.cjs
+            node scripts/collect_close_result.cjs --no-wait
           fi
+          if [ ! -f "$RESULT" ]; then echo "No result produced for $DATE"; exit 1; fi
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git add -- "$CAPTURE" "$RESULT" data/close/index.json
           if git diff --cached --quiet; then echo "Another runner already published $DATE"; exit 0; fi
-          git commit -m "Publish 14:30 close result $(date +%F)"
+          git commit -m "Publish 14:30 close result $DATE"
           for attempt in 1 2 3; do
             if ! git pull --rebase origin main; then
               git rebase --abort >/dev/null 2>&1 || true

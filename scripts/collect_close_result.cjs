@@ -7,6 +7,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { createRuntime } = require('./page-runtime.cjs');
 const { makeRequest, mapLimit, writeOnce } = require('./collect_auction_result.cjs');
+const { planCloseRun, waitForCloseCapture } = require('./close-run-plan.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const FIELDS = 'f2,f3,f6,f8,f10,f11,f12,f14,f17,f18,f22,f62,f100,f124,f184';
@@ -142,8 +143,9 @@ async function buildCloseResult(runtime, inputs, meta) {
 }
 
 async function main() {
-  const debug=process.argv.includes('--debug'),captureOnly=process.argv.includes('--capture-only'),scoreOnly=process.argv.includes('--score-only'),date=day();
+  const debug=process.argv.includes('--debug'),captureOnly=process.argv.includes('--capture-only'),scoreOnly=process.argv.includes('--score-only'),recovery=process.argv.includes('--no-wait'),date=process.env.CLOSE_TARGET_DATE||day();
   if(captureOnly&&scoreOnly||debug&&(captureOnly||scoreOnly))throw Error('Conflicting close collector modes');
+  if(!debug){const plan=planCloseRun({date,recovery});if(!plan.collect){console.log('Skip close collection:',JSON.stringify(plan));return;}}
   const output=debug?'/tmp/close-result-debug.json':path.join(ROOT,'data','close',`${date}.result.json`);
   const captureFile=path.join(ROOT,'data','close',`${date}.capture.json`);
   if(!debug&&fs.existsSync(output)){updateCloseIndex();console.log('Already frozen:',output);return;}
@@ -157,22 +159,25 @@ async function main() {
     throw Error('No saved close capture; scoring cannot fetch replacement 14:30 quotes');
   } else {
    if(!debug){
-    const weekday=new Date(instant(date,'12:00:00')).getUTCDay();if(weekday===0||weekday===6){console.log('Weekend: no result');return;}
-    while(Date.now()<instant(date,'14:30:03'))await sleep(Math.min(30000,instant(date,'14:30:03')-Date.now()));
+    const plan=await waitForCloseCapture(date,{recovery});
+    if(!plan.collect){console.log('Skip close collection:',JSON.stringify(plan));return;}
+    assertCloseCaptureTime(new Date(),date);
    }
-   const late=!debug&&Date.now()>=instant(date,'14:31:00');
-   captureMode=late?'late-recovery':'on-time';
-   const captureRequest=makeRequest(debug?Date.now()+60000:Date.now()+120000);
+   captureMode='on-time';
+   const captureRequest=makeRequest(debug?Date.now()+60000:Math.min(Date.now()+120000,instant(date,'24:00:00')));
    const runtime=createRuntime({collectorDate:date});runtime.run('tradeDateKey=()=>collectorDate');
    captureStartedAt=new Date().toISOString();let error;
    // Retry the complete input batch; late runs are allowed to recover the same
    // trading date and their minute-series scoring is still fixed at 14:00–14:30.
    for(let attempt=1;attempt<=3&&!inputs;attempt++){
-    try{inputs=await collectCloseInputs(runtime,captureRequest,date,debug,late)}catch(e){error=e;if(attempt<3)await sleep(250)}
+    if(!debug)assertCloseCaptureTime(new Date(),date);
+    const late=!debug&&Date.now()>=instant(date,'14:31:00');
+    if(late)captureMode='late-recovery';
+    try{inputs=await collectCloseInputs(runtime,captureRequest,date,debug,late)}catch(e){error=e;console.error('Close capture attempt '+attempt+' failed:',e.message);if(attempt<3)await sleep(250)}
    }
    if(!inputs)throw error||new Error('14:30 close inputs unavailable');
    captureCompletedAt=new Date().toISOString();
-   if(!debug&&late){assertCloseCaptureTime(new Date(captureStartedAt),date);assertCloseCaptureTime(new Date(captureCompletedAt),date);}
+   if(!debug){assertCloseCaptureTime(new Date(captureStartedAt),date);assertCloseCaptureTime(new Date(captureCompletedAt),date);if(Date.parse(captureCompletedAt)>=instant(date,'14:31:00'))captureMode='late-recovery';}
    if(captureOnly){
     const capture={schemaVersion:1,kind:'close-capture',tradeDate:date,debug:false,captureMode,captureStartedAt,captureCompletedAt,inputs};
     capture.checksum=crypto.createHash('sha256').update(JSON.stringify(capture)).digest('hex');
@@ -184,7 +189,8 @@ async function main() {
     capture.checksum=crypto.createHash('sha256').update(JSON.stringify(capture)).digest('hex');writeOnce(captureFile,capture);
   }
   if(captureOnly)return;
-  const historyRequest=makeRequest(debug?Date.now()+240000:Date.now()+240000);
+  if(!debug)assertCloseCaptureTime(new Date(),date);
+  const historyRequest=makeRequest(debug?Date.now()+240000:Math.min(Date.now()+240000,instant(date,'24:00:00')));
   const runtime=createRuntime({collectorDate:date});runtime.run('tradeDateKey=()=>collectorDate');
   runtime.context.closeRequest=historyRequest;
   runtime.context.fetch=async url=>({ok:true,json:async()=>historyRequest(url,5000)});
@@ -194,6 +200,7 @@ async function main() {
   if(!debug){
     // Result publication may happen any time before local midnight. The
     // minute window is already fixed at 14:00–14:30, so no later quote is used.
+    assertCloseCaptureTime(new Date(),date);
     runtime.context.builtClose=result;runtime.run('validateFrozenClose(builtClose)');writeOnce(output,result);updateCloseIndex();
   }else fs.writeFileSync(output,JSON.stringify(result));
   console.log(JSON.stringify({output,snapshotId:result.snapshotId,coverage:inputs.coverage,counts:Object.fromEntries(Object.entries(result.universes).map(([k,v])=>[k,{candidates:v.scannedCount,minuteReady:v.minuteReady,picks:v.picks.length}]))}));

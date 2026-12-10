@@ -2,11 +2,16 @@ name: Close snapshot collector
 
 on:
   schedule:
-    # Early independent runners wait until 14:30:03. Later attempts provide
-    # redundancy, but schedule delivery is not guaranteed by GitHub.
+    # Early independent runners wait at most 345 minutes until 14:30:03.
+    # Delayed runs keep their original UTC schedule date and skip after midnight.
+    - cron: '17 1,2,3 * * 1-5' # 09:17, 10:17, 11:17 Shanghai
     - cron: '27,57 4 * * 1-5' # 12:27, 12:57 Shanghai
     - cron: '27,57 5 * * 1-5' # 13:27, 13:57 Shanghai
     - cron: '20,25,30 6 * * 1-5' # 14:20, 14:25, 14:30 Asia/Shanghai
+  workflow_run:
+    # An already-running premarket task provides another early wakeup path.
+    workflows: ['Premarket candidate collector']
+    types: [completed]
   workflow_dispatch:
     inputs:
       debug:
@@ -14,9 +19,14 @@ on:
         required: false
         default: false
         type: boolean
+      trade_date:
+        description: 'Optional Shanghai trade date (YYYY-MM-DD); expired dates skip'
+        required: false
+        type: string
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   # Dated close files are write-once. Parallel attempts are intentional: the
@@ -26,9 +36,10 @@ concurrency:
 
 jobs:
   collect:
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
-    # Covers the earliest 12:27 start plus capture, scoring and publication.
-    timeout-minutes: 180
+    # Covers the 08:50 premarket callback plus capture, scoring and publication.
+    timeout-minutes: 360
     env:
       TZ: Asia/Shanghai
     steps:
@@ -39,9 +50,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Resolve trade date and bounded capture window
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/close-run-plan.cjs
       - name: Verify frozen snapshots and time windows
+        if: ${{ steps.plan.outputs.collect == 'true' }}
         run: node --test tests/*.test.cjs
       - name: Capture and freeze 14:30 inputs
+        if: ${{ steps.plan.outputs.collect == 'true' }}
         run: |
           if [ "${{ inputs.debug }}" = "true" ]; then
             node scripts/collect_close_result.cjs --debug
@@ -49,15 +67,16 @@ jobs:
             node scripts/collect_close_result.cjs --capture-only
           fi
       - name: Publish immutable 14:30 capture
-        if: ${{ inputs.debug != true }}
+        if: ${{ steps.plan.outputs.collect == 'true' && inputs.debug != true }}
         run: |
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           mkdir -p data/close
-          target="data/close/$(TZ=Asia/Shanghai date +%F).capture.json"
+          target="data/close/${CLOSE_TARGET_DATE}.capture.json"
+          if [ ! -f "$target" ]; then exit 0; fi
           git add -- "$target"
           if git diff --cached --quiet; then exit 0; fi
-          git commit -m "Capture 14:30 close inputs $(date +%F)"
+          git commit -m "Capture 14:30 close inputs ${CLOSE_TARGET_DATE}"
           for attempt in 1 2 3; do
             if ! git pull --rebase origin main; then
               git rebase --abort >/dev/null 2>&1 || true
@@ -75,17 +94,18 @@ jobs:
           done
           exit 1
       - name: Score from saved 14:30 capture
-        if: ${{ inputs.debug != true }}
+        if: ${{ steps.plan.outputs.collect == 'true' && inputs.debug != true }}
         run: node scripts/collect_close_result.cjs --score-only
       - name: Publish immutable dated result
-        if: ${{ inputs.debug != true }}
+        if: ${{ steps.plan.outputs.collect == 'true' && inputs.debug != true }}
         run: |
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          target="data/close/$(TZ=Asia/Shanghai date +%F).result.json"
+          target="data/close/${CLOSE_TARGET_DATE}.result.json"
+          if [ ! -f "$target" ]; then exit 0; fi
           git add -- "$target" data/close/index.json
           if git diff --cached --quiet; then exit 0; fi
-          git commit -m "Freeze 14:30 close result $(date +%F)"
+          git commit -m "Freeze 14:30 close result ${CLOSE_TARGET_DATE}"
           for attempt in 1 2 3; do
             if ! git pull --rebase origin main; then
               git rebase --abort >/dev/null 2>&1 || true
@@ -99,7 +119,7 @@ jobs:
           exit 1
       - name: Preserve raw capture and result even if publication fails
         uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ always() && steps.plan.outputs.collect == 'true' }}
         with:
           name: close-capture-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -108,7 +128,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - uses: actions/upload-artifact@v4
-        if: ${{ inputs.debug == true }}
+        if: ${{ steps.plan.outputs.collect == 'true' && inputs.debug == true }}
         with:
           name: close-result-debug
           path: /tmp/close-result-debug.json

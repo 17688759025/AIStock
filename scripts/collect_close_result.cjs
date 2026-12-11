@@ -136,9 +136,9 @@ async function buildCloseResult(runtime, inputs, meta) {
     const selected=shortlist(base.filter(s=>!mainOnly||isMainBoard(s))),valid=selected.filter(s=>byCode.has(s.code)).map(s=>({...structuredClone(byCode.get(s.code)),sectorScore:sectorByCode.get(s.code)}));
     const candidates=valid.filter(s=>!isNearLimit(s)&&s.windowChange>-.8&&((s.mainFlow||0)>0||(s.bigBuyCount||0)>0));
     prepareCloseScores(candidates);const picks=rank(candidates).map(s=>({...s,frozenClose:true}));
-    universes[scope]={scannedCount:market.length,shortlistedCount:selected.length,minuteReady:valid.length,candidateCount:candidates.length,candidates:structuredClone(candidates),picks};
+    universes[scope]={scannedCount:market.length,shortlistedCount:selected.length,minuteReady:valid.length,dayAnalysisReady:valid.filter(s=>s.closeDay?.available).length,candidateCount:candidates.length,candidates:structuredClone(candidates),picks};
    }
-   return{schemaVersion:1,modelVersion:CLOSE_MODEL_VERSION,tradeDate:closeMeta.tradeDate,selectionTime:'14:30',windowStart:'14:00',windowEnd:'14:30',status:'final',debug:false,timezone:'Asia/Shanghai',...closeMeta,recoveredLate:closeMeta.captureMode==='late-recovery',snapshotBasis:'14:00–14:30分钟线',source:closeInputs.source,sourceCoverage:closeInputs.coverage,events:closeInputs.events,universes};
+   return{schemaVersion:1,modelVersion:CLOSE_MODEL_VERSION,modelWeights:structuredClone(CLOSE_WEIGHTS),analysisWindow:'09:30–14:30',tradeDate:closeMeta.tradeDate,selectionTime:'14:30',windowStart:'14:00',windowEnd:'14:30',status:'final',debug:false,timezone:'Asia/Shanghai',...closeMeta,recoveredLate:closeMeta.captureMode==='late-recovery',snapshotBasis:'14:00–14:30分钟线',source:closeInputs.source,sourceCoverage:closeInputs.coverage,events:closeInputs.events,universes};
   })()`);
 }
 

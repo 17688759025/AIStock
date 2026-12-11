@@ -124,12 +124,13 @@ test('close result index is date sorted and stable when rebuilt', () => {
   }finally{fs.rmSync(root,{recursive:true,force:true})}
 });
 
-test('collector uses unchanged close weights, freezes both scopes and permits green-price money inflows', async () => {
+test('collector freezes v2 weights and both scopes and permits green-price money inflows', async () => {
   const r=runtimeAt();r.context.points=series();r.run("loadWindow=async s=>applyCloseWindow(s,points,'close',100)");
   const inputs={source:'测试',events:[],coverage:{eventComplete:true},rows:Array.from({length:12},(_,i)=>({code:String(i<10?600000+i:300000+i),name:'模拟'+i,sector:'测试',currentChange:-1,amount:1e8,volume:1,turnover:1,mainFlow:1e7+i*1e6,flowRatio:i+1,speed:1,fiveMin:1,bigBuyCount:1,signals:[]}))};
   const meta={tradeDate:DATE,captureStartedAt:`${DATE}T14:30:03+08:00`,captureCompletedAt:`${DATE}T14:30:25+08:00`};
   const result=await buildCloseResult(r,inputs,meta);
-  assert.deepEqual(plain(r.run('CLOSE_WEIGHTS')),{flow:32,flowRatio:13,grab:20,volume:15,trend:10,continuity:5,speed:2,sector:3});
+  assert.deepEqual(plain(result.modelWeights),{flow:25,flowRatio:10,grab:15,volume:10,trend:8,continuity:4,speed:2,sector:3,dayTrend:10,support:13});
+  assert.equal(result.analysisWindow,'09:30–14:30');assert.equal(result.universes.main.dayAnalysisReady,10);
   assert.equal(result.universes.main.scannedCount,10);assert.equal(result.universes.all.scannedCount,12);assert.equal(result.universes.main.picks.length,5);
   assert.ok(result.universes.main.picks.every(s=>s.frozenClose&&s.currentChange===-1&&s.mainFlow>0));
   const late=await buildCloseResult(r,inputs,{...meta,captureMode:'late-recovery'});
